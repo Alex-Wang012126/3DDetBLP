@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SUN RGB-D · 逐帧检查</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f7;color:#182e3e;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1320px;margin:auto;padding:24px 3%}header,.row,nav{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header{justify-content:space-between}h1{font-size:25px;letter-spacing:-.5px;margin:0}small,#meta,.muted{color:#576d7c;font-size:13px}
+button,select{font:inherit;font-size:14px;color:inherit;padding:7px 12px;border:1px solid #d0d9e2;border-radius:7px;background:white;cursor:pointer;max-width:100%}
+button:hover{border-color:#008777}button.on{background:#07665e;color:white;border-color:#07665e}
+#controls{margin:20px 0 14px}#controls label{font-size:13px;color:#466073}#controls select{color:#122e40;font-weight:600}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 345px;gap:18px}
+article,aside,details{min-width:0;background:white;border:1px solid #dce3ea;border-radius:13px;padding:16px}
+nav{gap:6px;margin-bottom:14px}nav button{flex:1;white-space:nowrap}canvas{display:block;width:100%;background:#102334;border-radius:7px;touch-action:none}
+#readout{font:13px/1.7 Consolas,monospace;padding:9px 0;min-height:44px;color:#2d5265}
+h2{font-size:17px;margin:0 0 10px}p{margin:8px 0}#how{font-size:14px}#legend{margin:10px 0 0}
+mark{padding:3px 8px;border-radius:5px;background:#e4f4f1;color:#065749}#hit{font-size:14px;font-weight:600}aside{font-size:14px}#score{font-size:32px;font-weight:650;letter-spacing:-1px}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:13px}td,th{padding:8px 1px;border-bottom:1px solid #e6ebef;text-align:left}th{font-weight:500;color:#576d7c}td:last-child,th:last-child{text-align:right}
+hr{border:0;border-top:1px solid #e6ebef;margin:15px 0}details{margin:14px 0}summary{cursor:pointer;font-weight:600}pre{overflow:auto;font-size:13px}
+#hint{font-size:13px;color:#536374}a{color:#006960}
+.pairbar{margin-bottom:12px;padding:12px;background:#e7eef2;border-radius:9px}
+.pairbar select,#errors{min-width:0;max-width:100%}#errors{border-color:#c48d4a;color:#854400}
+#pair{border-left:4px solid #138477;padding:9px 11px;background:#edf8f3;border-radius:5px;margin-bottom:8px}
+#pair.warn{border-color:#c57613;background:#fff5e4}#pair.note{border-color:#91a4ae;background:#eef3f6}
+#pair strong{font-size:16px}#pair p{margin:3px 0 0}#pair small{display:block}
+#official{font-size:13px;background:#f2f5f7;border-radius:6px;padding:9px;margin-top:10px}
+#pairHelp{font-size:13px;margin:0 0 12px;color:#425d71}
+.labels{font-weight:600}.row label select{max-width:100%}
+@media(max-width:900px){.grid{grid-template-columns:1fr}main{padding:12px}nav button{flex:1 1 40%}article{padding:10px}}
+</style>
+<main>
+<header><div><small>SUN RGB-D　/　A 组开发样本</small><h1>从二维框到三维框</h1></div><span id="meta"></span></header>
+<div class="row" id="controls">
+<label>帧 <select id="frame"></select></label>
+<label>候选 <select id="candidate"></select></label>
+<button id="prev" aria-label="上一个候选">←</button><button id="next" aria-label="下一个候选">→</button>
+<select id="jump" aria-label="示例"><option value="">跳到示例…</option></select>
+<select id="errors" aria-label="查看类别不一致的候选"></select>
+</div>
+<div class="grid">
+<article>
+<div class="row pairbar">
+<label>GT 对照 <select id="mode"><option value="position">按二维位置 · 忽略类别</option><option value="formal">按三维重叠 · 限同类</option></select></label>
+<select id="instance" aria-label="手动查看本帧任一 GT"></select>
+</div>
+<p id="pairHelp"></p>
+<nav id="tabs"><button>1　二维检测</button><button>2　深度图</button><button>3　三维点云</button><button>4　投影对照</button></nav>
+<canvas id="scene" width="1000" height="660"></canvas>
+<div id="legend" class="row"></div>
+<div id="readout"></div>
+<div id="how"></div>
+</article>
+<aside>
+<h2 id="title"></h2>
+<div id="pair"></div>
+<div id="values"></div><hr>
+<div class="row"><b>所选 GT 的 3D IoU</b><span id="score"></span></div>
+<div id="compare"></div>
+<p id="hint"></p>
+<div class="row"><b>正式评测</b><select id="threshold" aria-label="IoU 阈值"></select><span id="hit"></span></div>
+<div id="official"></div><hr><b>全部开发样本</b>
+<div id="overall"></div><p class="muted">命中要求类别一致、重叠达标，且标注尚未被更高分的预测占用。切换阈值只改变评测标准。</p>
+</aside></div>
+<details><summary>查看当前候选的原始数值、内参与标注</summary><pre id="raw"></pre></details>
+<details><summary>多把椅子怎样配对？为什么对照框和评测框可能不同？</summary>
+<p>GT # 是本帧 SUN RGB-D 标注的物体编号，候选编号来自检测器。两个编号各自独立。这里仅列本次评测词表中有三维标注的物体。</p>
+<p>按位置查看时，先不看类别，只保留二维 IoU ≥ 0.50 的候选关系。每帧优先让尽量多的物体一对一配对，再最大化总二维 IoU。重复候选可参考其最接近的标注，但不重复计入一对一统计。遮挡、标注误差和相邻目标可能造成歧义。可手动切换 GT 检查。</p>
+<p>正式评测只看同类三维框。每个候选按置信度从高到低处理，在当前帧找同类中 3D IoU 最大的 GT。达标且未被占用才计入命中。若已被占用，不再改配第二名。阈值只影响正式判定，不改变图中的辅助配对。</p>
+</details>
+<small>数据来自本次实验记录、dev20 原始图像和 SUNRGBDMeta2DBB_v2.mat。可用桌面版 Edge 或 Chrome 离线打开。</small>
+</main>
+<script>
+const data=/*RUN_DATA*/null;
+const $=id=>document.getElementById(id),cv=$('scene'),ctx=cv.getContext('2d'),frames=data.frames;
+const orange='#ffb536',green='#45f4b0', f2=x=>x.toFixed(2), f3=x=>x.toFixed(3);
+let f,r,img,depth,heat,cloud,gt,tab=0,angle=0,pitch=0.88,serial=0,drag=null,zoom=1;
+function opt(id,v,text){$(id).add(new Option(text,v))}
+frames.forEach((q,i)=>opt('frame',i,q.id+' · '+q.sensor+' · '+q.rows.length+' 框'));
+data.summary.forEach((q,i)=>opt('threshold',i,'≥ '+f2(+q.iou)));
+for(const [key,n] of [['007297:1','书架 → 梳妆柜'],['007297:0','床 · 粗定位'],['006504:9','多把椅子 · GT #8'],['005183:18','有效深度不足']]){
+ if(frames.some(q=>q.rows.some(a=>a.id===key)))opt('jump',key,n)
+}
+const names={bed:'床',table:'桌子',sofa:'沙发',chair:'椅子',toilet:'马桶',desk:'书桌',dresser:'梳妆柜',night_stand:'床头柜',bookshelf:'书架',bathtub:'浴缸'};
+const label=x=>x+'（'+(names[x]||x)+'）';
+function mismatch(q,a){return a.spatial && q.gt[a.spatial.target].label!==a.label}
+const errors=frames.flatMap(q=>q.rows.filter(a=>mismatch(q,a)).map(a=>[a,q.gt[a.spatial.target]]));
+const primary=errors.filter(([a])=>a.spatial.primary).length;
+opt('errors','','类别不一致 · '+primary+' 对，另有 '+(errors.length-primary)+' 个重复候选');
+for(const [a,t] of errors.sort(([x],[y])=>Number(y.spatial.primary)-Number(x.spatial.primary))){
+ opt('errors',a.id,a.id+'　'+a.label+' → '+t.label+(a.spatial.primary?'':' · 重复'))
+}
+$('errors').onchange=e=>{if(e.target.value){$('mode').value='position';tab=3;jump(e.target.value)}};
+$('meta').textContent=data.model+'　·　二维分数 ≥ '+data.threshold+'　·　'+frames.length+' 帧';
+$('overall').innerHTML='<table><tr><th>IoU</th><th>命中 / 标注</th><th>mAP</th></tr>'+data.summary.map(q=>'<tr><td>'+f2(+q.iou)+'</td><td>'+q.tp+' / '+q.gt+'</td><td>'+(100*q.mAP).toFixed(+q.mAP<.001?5:2)+'%</td></tr>').join('')+'</table>';
+async function load(key){
+ const num=++serial; depth=null; f=frames[+$('frame').value]; $('candidate').length=0;
+ f.rows.forEach((a,i)=>opt('candidate',i,a.id+' · '+a.label+' · '+f3(a.score)+(mismatch(f,a)?' *':'')));
+ $('candidate').selectedIndex=Math.max(0,f.rows.findIndex(a=>a.id===key));
+ const photo=new Image(); photo.src='data:image/jpeg;base64,'+f.rgb;
+ const bytes=Uint8Array.from(atob(f.depth),c=>c.charCodeAt(0));
+ const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
+ const raw=await new Response(stream).arrayBuffer();await photo.decode(); if(num!==serial)return;
+ depth=new Uint16Array(raw);img=photo;
+ heat=document.createElement('canvas');heat.width=f.w;heat.height=f.h;
+ const h=heat.getContext('2d'), pixels=h.createImageData(f.w,f.h);
+ for(let i=0;i<depth.length;i++){
+  const t=Math.min(1,depth[i]/8000);
+  pixels.data.set(depth[i]?[250-221*t,204-137*t,74+116*t,255]:[8,18,25,255],4*i)
+ }
+ h.putImageData(pixels,0,0);choose();
+}
+function jump(key){$('frame').value=frames.findIndex(q=>q.rows.some(a=>a.id===key));load(key)}
+$('frame').onchange=()=>load();$('candidate').onchange=()=>choose();
+$('jump').onchange=e=>{if(e.target.value){$('mode').value='position';jump(e.target.value)}e.target.value=''};
+function step(delta){const m=$('candidate');if(m.length){m.selectedIndex=(m.selectedIndex+delta+m.length)%m.length;choose()}}
+$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);
+$('threshold').onchange=()=>{if(depth)info()};
+$('mode').onchange=()=>{if(depth)choose()};
+$('instance').onchange=()=>{if(depth){gt=f.gt[+$('instance').value];info();draw()}};
+[...$('tabs').children].forEach((b,i)=>b.onclick=()=>{tab=i;if(depth)draw()});
+function dot(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]}
+function point(x,y){
+ const d=depth[y*f.w+x]/1000,k=f.K, p=[(x+1-k[0][2])*d/k[0][0],d,-(y+1-k[1][2])*d/k[1][1]];
+ return f.R.map(v=>dot(v,p))
+}
+function corners(b){
+ if(!b)return [];
+ return Array.from({length:8},(_,i)=>b.center.map((x,j)=>x+b.size.reduce((z,s,k)=>z+s*b.basis[k][j]*(i>>k&1?.5:-.5),0)))
+}
+function project(p){
+ const [x,d,z]=p.map((_,j)=>dot(p,f.R.map(row=>row[j]))),k=f.K;
+ return d>0?[x/d*k[0][0]+k[0][2]-1,-z/d*k[1][1]+k[1][2]-1]:null
+}
+function box(b,color,projection){
+ const a=corners(b).map(projection);ctx.strokeStyle=color;ctx.lineWidth=2.6;ctx.beginPath();
+ a.forEach((p,i)=>{for(let j of [1,2,4])if(!(i&j)&&p&&a[i+j]){ctx.moveTo(...p);ctx.lineTo(...a[i+j])}});ctx.stroke()
+}
+function rectangle(xy,color,dashed){
+ const [x,y,u,v]=xy;ctx.save();
+ ctx.setLineDash(dashed?[8,5]:[]);
+ ctx.lineWidth=dashed?3:5;ctx.strokeStyle='#13202ab0';ctx.strokeRect(x,y,u-x,v-y);
+ ctx.lineWidth=dashed?2:3.5;ctx.strokeStyle=color;ctx.strokeRect(x,y,u-x,v-y);
+ ctx.restore()
+}
+function tags(pred,truth,w,h){
+ ctx.save();const unit=w/760, height=24*unit;
+ ctx.font='bold '+14*unit+'px system-ui';ctx.textBaseline='middle';
+ let prior;
+ function tag(points,text,color,low){
+  const visible=points.filter(Boolean);if(!visible.length)return;
+  const width=ctx.measureText(text).width+16*unit;
+  const x=Math.max(3,Math.min(w-width-3,Math.min(...visible.map(p=>p[0]))));
+  const yy=visible.map(p=>p[1]);
+  let y=Math.max(3,Math.min(h-height-3,low?Math.max(...yy):Math.min(...yy)-height));
+  if(prior&&Math.abs(y-prior[1])<height+2&&x<prior[0]+prior[2]&&x+width>prior[0])
+    y=prior[1]+2*height+6<h?prior[1]+height+3:prior[1]-height-3;
+  prior=[x,y,width];ctx.fillStyle='#102334f5';ctx.fillRect(x,y,width,height);
+  ctx.fillStyle=color;ctx.fillText(text,x+8*unit,y+height/2)
+ }
+ if(r)tag(pred,'预测 '+r.label,orange,false);
+ if(gt)tag(truth,'GT #'+gt.objid+' '+gt.label,green,true);
+ ctx.restore()
+}
+function choose(){
+ if(!depth)return;
+ r=f.rows[+$('candidate').value];cloud=[];zoom=1;angle=0;pitch=.88;
+ $('errors').value=r&&mismatch(f,r)?r.id:'';
+ const index=$('mode').value==='position'?r?.spatial?.target:(r?.overlap>0?r.target:undefined);
+ gt=f.gt[index];$('instance').length=0;
+ opt('instance',-1,gt?'隐藏标注':'未配对 · 可手动选 GT');
+ f.gt.forEach((t,i)=>opt('instance',i,'GT #'+t.objid+' · '+label(t.label)+(i===index?' ✓':'')));
+ $('instance').value=gt?index:-1;
+ if(r){
+  const [x,y,a,b]=r.xyxy,step=Math.max(1,Math.ceil(r.points/14000));let n=0;
+  for(let v=Math.floor(y);v<b;v++)for(let u=Math.floor(x);u<a;u++)
+   if(depth[v*f.w+u]&&n++%step===0)cloud.push(point(u,v))
+ }
+ info();draw()
+}
+function info(){
+ const j=+$('threshold').value,t=+data.summary[j].iou,b=r?.box;
+ const same=f.gt[r?.target], s=r?.spatial, byPos=$('mode').value==='position';
+ const automatic=byPos?f.gt[s?.target]:(r?.overlap>0?same:undefined);
+ const manual=gt!==automatic, pair=gt&&r?r.comparisons[f.gt.indexOf(gt)]:null;
+ const status=manual?'手动查看':!gt?'没有可靠配对':!byPos?'同类最佳重叠':s.primary?'二维位置一对一配对':'重复候选，仅作参考';
+ $('pairHelp').textContent=byPos?'按原始二维框找物体，二维 IoU 至少 0.50。星号 * 表示预测与位置配对的类别不一致。':'查看正式评测优先考虑的同类 GT。三维框完全不重叠时不自动画出无关标注。';
+ $('pair').className=!pair?'note':r.label!==gt.label?'warn':'';
+ $('pair').innerHTML=pair?'<strong>GT #'+gt.objid+'　'+label(gt.label)+'</strong><p>'+
+   (gt.label===r.label?'类别一致':'类别不一致')+'　·　二维 IoU '+f3(pair.iou2d)+'</p><small>'+status+
+   (byPos&&!manual&&s?.ambiguous?'，有多个达标 GT，请核查':'')+
+   (gt.projection_warning?'。该 GT 的二维标注与三维投影不重叠，请复核标注':'')+'</small>':
+   (manual?'已隐藏对照框':byPos?(f.gt.length?'无达标二维配对，可手动检查 GT。':'本帧没有评测范围内的 GT。'):'没有重叠的同类三维框。');
+ $('title').textContent=r?r.label+'　·　'+r.id:'本帧没有候选';
+ $('values').innerHTML=r?'<table><tr><th>二维置信度</th><td>'+f3(r.score)+'</td></tr><tr><th>框内有效点</th><td>'+r.points.toLocaleString()+'</td></tr><tr><th>二维框 / px</th><td>'+r.xyxy.map(Math.round).join(', ')+'</td></tr></table>':'';
+ $('score').textContent=pair&&b?f3(pair.iou3d):'—';
+ $('hit').innerHTML='<mark>'+(!b?'未生成三维框':!same?'无同类标注':r.match[j]?'命中':r.overlap<t?'重叠不足':'重复检测')+'</mark>';
+ $('official').textContent=(!b?'无三维预测，不参与排序。':!same?'本帧无 '+r.label+' 标注。':r.overlap===0?'同类最佳 3D IoU 为 0。':'同类最佳 GT #'+same.objid+' · '+same.label+' · 3D IoU '+f3(r.overlap))+
+   (pair&&gt.label!==r.label?' 当前对照的类别不同，不计为该 GT 的命中。':'');
+ const fmt=(a,i)=>a?(i===0?a.size.slice(0,2).sort((u,v)=>v-u).concat(a.size[2]):a.center).map(f2).join(' / '):'—';
+ $('compare').innerHTML='<table><tr><th>米</th><th>水平长边 / 短边 / 高</th></tr><tr><td>预测</td><td>'+fmt(b,0)+'</td></tr><tr><td>标注</td><td>'+fmt(gt,0)+'</td></tr></table>';
+ $('hint').textContent=!r?'请切换到其他帧。':!b?(r.points<30?'有效深度点少于 30 个，拟合在这里停止。':'拟合尺寸退化。'):!gt?'未选择对照框。':'预测中心与标注中心相距 '+f2(Math.hypot(...b.center.map((x,i)=>x-gt.center[i])))+' 米。';
+ $('raw').textContent=JSON.stringify({frame:f.id,K:f.K,Rtilt:f.R,prediction:r,displayed_gt:gt??null,best_same_class:same??null,all_targets:f.gt},null,2)
+}
+function cloudView(){
+ const W=cv.width,H=cv.height;
+ ctx.fillStyle='#102334';ctx.fillRect(0,0,W,H);
+ const points=cloud.concat(corners(r?.box),corners(gt));if(!points.length){ctx.fillStyle='white';ctx.font='22px sans-serif';ctx.fillText('没有可显示的有效点',40,65);return}
+ const axes=[0,1,2].map(j=>points.map(p=>p[j])),center=axes.map(a=>(Math.min(...a)+Math.max(...a))/2);
+ const scale=.87*Math.min(W,H)*zoom/(Math.hypot(...axes.map(a=>Math.max(...a)-Math.min(...a)))||1);
+ const c=Math.cos(angle),s=Math.sin(angle),cp=Math.cos(pitch),sp=Math.sin(pitch);
+ function proj(p){const [x,y,z]=p.map((v,i)=>v-center[i]);return [W/2+(x*c-y*s)*scale,H/2-((x*s+y*c)*sp+z*cp)*scale]}
+ ctx.fillStyle='#7ac5eb99';for(const p of cloud)ctx.fillRect(...proj(p),2.6,2.6);
+ box(r?.box,orange,proj);box(gt,green,proj);
+ tags(corners(r?.box).map(proj),corners(gt).map(proj),W,H);
+ ctx.fillStyle='white';ctx.font='18px system-ui';ctx.fillText('1 m',24,H-34);ctx.fillRect(24,H-25,scale,2)
+}
+function draw(){
+ [...$('tabs').children].forEach((b,i)=>b.classList.toggle('on',i===tab));
+ cv.width=1000;cv.height=Math.round(1000*f.h/f.w);cv.style.cursor=tab===2?'grab':'crosshair';
+ const k=cv.width/f.w;
+ if(tab===2)cloudView();
+ else{
+  ctx.scale(k,k);ctx.drawImage(tab===1?heat:img,0,0);
+  if(tab===3){
+   box(r?.box,orange,project);box(gt,green,project);
+   tags(corners(r?.box).map(project),corners(gt).map(project),f.w,f.h)
+  }else{
+   if(r)rectangle(r.xyxy,orange,false);
+   if(gt)rectangle(gt.xyxy,green,true);
+   const ends=b=>b?[b.xyxy.slice(0,2),b.xyxy.slice(2)]:[];
+   tags(ends(r),ends(gt),f.w,f.h)
+  }
+ }
+ $('legend').innerHTML=(r?'<b style="color:#955300">■ 预测 '+label(r.label)+'</b>':'')+
+  (gt?'<b style="color:#047456">■ GT #'+gt.objid+' '+label(gt.label)+'</b>':'')+
+  (tab===1?'<span>近 0 m</span><span style="height:10px;width:110px;background:linear-gradient(90deg,#facc4a,#1d43be)"></span>远 8 m　黑色为无效深度':tab===2?'　浅蓝为采样点':'');
+ $('readout').textContent=tab===2?'拖动旋转 · 滚轮缩放 · 双击俯视　｜　显示 '+cloud.length+' 个点，拟合使用全部有效点':'移动鼠标查看像素、实测深度与三维坐标';
+ $('how').textContent=['Grounding DINO 只读取彩色图和固定词表。分数表示二维检测置信度，不衡量三维框的准确性。','深度值解码为米，保留框内非零像素。框内的墙面、地板等背景也会进入拟合。','用内参将像素还原为三维点，再用 Rtilt 校正相机倾斜。水平面主成分给出方向，三个局部轴的 5% 和 95% 分位决定边界。','将三维框的八个角点投回照片。图中比较的是投影，右侧 IoU 使用三维交集与并集的体积计算。'][tab]
+}
+cv.onpointerdown=e=>{if(tab===2){drag=[e.clientX,e.clientY];cv.setPointerCapture(e.pointerId)}};
+cv.onpointerup=cv.onpointercancel=()=>drag=null;
+cv.onpointermove=e=>{
+ if(!depth)return;
+ if(tab===2){if(drag){angle+=(e.clientX-drag[0])*.01;pitch=Math.max(-1.57,Math.min(1.57,pitch+.01*(e.clientY-drag[1])));drag=[e.clientX,e.clientY];cloudView()}return}
+ const rect=cv.getBoundingClientRect(),x=Math.floor((e.clientX-rect.left)*f.w/rect.width),y=Math.floor((e.clientY-rect.top)*f.h/rect.height),d=depth[y*f.w+x];
+ $('readout').textContent='像素 ('+x+', '+y+')　'+(d?'深度 '+f3(d/1000)+' m　｜　XYZ ('+point(x,y).map(f3).join(', ')+') m':'深度无效')
+};
+cv.onwheel=e=>{if(tab===2&&depth){e.preventDefault();zoom=Math.min(8,Math.max(.4,zoom*Math.exp(-.001*e.deltaY)));cloudView()}};
+cv.ondblclick=()=>{if(tab===2&&depth){angle=0;pitch=Math.PI/2;zoom=1;cloudView()}};
+const start=location.hash.slice(1)||'007297:1';
+if(frames.some(q=>q.rows.some(a=>a.id===start)))jump(start);else load();
+</script></html>
