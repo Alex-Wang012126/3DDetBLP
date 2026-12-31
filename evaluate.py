@@ -62,12 +62,14 @@ def draw(image, boxes, K, tilt, color, title):
 
 def process(out, masks=None):
     cfg = json.loads((out/"config.json").read_bytes())
+    dataset = cfg.get("dataset","dev100")
+    trim = cfg.get("trim",5)
     proposals = json.loads((out/"candidates.json").read_bytes())
     labels = cfg["labels"]
     pred, gt = {}, {}
     for frame in cfg["frames"]:
         uid = frame["id"]
-        folder = DATA/"dev100"/uid
+        folder = DATA/dataset/uid
         depth = decode(cv2.imread(str(folder/"depth.png"), cv2.IMREAD_UNCHANGED))
         image = cv2.imread(str(folder/"rgb.jpg"))
         if image.shape[:2] != depth.shape:
@@ -83,24 +85,28 @@ def process(out, masks=None):
                     raise ValueError("Mask shape mismatch")
         for i,r in enumerate(proposals[uid]):
             d = depth if masks is None else depth*keep[i]
-            pred[uid].append(dict(r,box=fit(r["xyxy"],d,K,tilt)))
+            pred[uid].append(dict(r,box=fit(r["xyxy"],d,K,tilt,trim=trim)))
     (out/"predictions.json").write_text(json.dumps(pred, indent=2, allow_nan=False))
-    # No class or box annotations enter detection or fitting.
-    rows = {f"{i:06d}": row for i, row in select()}
+    # B uses only the set of present class names. Neither mode uses GT boxes for fitting.
+    rows = {f"{i:06d}": row for i, row in select(dataset)}
     (out/"overlays").mkdir(exist_ok=True)
     for frame in cfg["frames"]:
         uid = frame["id"]
         if rows[uid]["sequenceName"] != frame["sequence"]:
             raise ValueError("Annotation mismatch")
         gt[uid] = targets(rows[uid], labels)
-        image = cv2.imread(str(DATA/"dev100"/uid/"rgb.jpg"))
+        image = cv2.imread(str(DATA/dataset/uid/"rgb.jpg"))
         K, tilt = np.array(frame["K"]), np.array(frame["Rtilt"])
         boxes = [r["box"] for r in pred[uid] if r["box"]]
-        left = draw(image, boxes, K, tilt, (0, 190, 255), uid+("  A0 rectangle" if masks is None else "  A1 SAM"))
+        left = draw(image, boxes, K, tilt, (0, 190, 255), uid+("  A0 rectangle" if masks is None else f"  A1 SAM {trim}-{100-trim}"))
         right = draw(image, gt[uid], K, tilt, (80, 240, 90), "Ground truth / selected classes")
         if not cv2.imwrite(str(out/"overlays"/(uid+".jpg")), np.hstack((left, right))):
             raise IOError("Overlay write failed")
     (out/"targets.json").write_text(json.dumps(gt, indent=2, allow_nan=False))
+    write_scores(out,gt,pred,labels,proposals)
+
+
+def write_scores(out,gt,pred,labels,proposals):
     details, summary = [], []
     for threshold in [0.25, 0.50]:
         metrics = [score(gt, pred, label, threshold) for label in labels]

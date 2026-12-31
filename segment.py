@@ -31,7 +31,7 @@ def segment(image, rows, model, processor):
         raise ValueError("Expected one binary mask per box")
     return masks,np.array(quality)
 
-def process(out):
+def process(out,wide=False):
     cfg,rows=[json.loads((out/(f+".json")).read_bytes()) for f in ("config","candidates")]
     for name,(_,digest) in FILES.items():
         verify(SAM/name,digest)
@@ -46,7 +46,7 @@ def process(out):
     start=perf_counter()
     for j,frame in enumerate(cfg["frames"],1):
         uid=frame["id"]
-        src=DATA/"dev100"/uid
+        src=DATA/cfg.get("dataset","dev100")/uid
         for name,digest in frame["sha256"].items():
             verify(src/name,digest)
         rgb=Image.open(src/"rgb.jpg").convert("RGB")
@@ -60,9 +60,11 @@ def process(out):
              input="RGB, XYXY box",selection="single mask intersect box, no fallback")
     print(log,flush=True)
     write(out/"sam.json",log)
-    for name in ["A0","A1"]:
+    for name in (["A0","A1","A1_wide"] if wide else ["A0","A1"]):
         dst=out/name
         dst.mkdir(exist_ok=True)
-        write(dst/"config.json",dict(cfg,group=name))
+        trim=1 if name=="A1_wide" else 5
+        write(dst/"config.json",dict(cfg,group=name,trim=trim,
+              fit=f"XY PCA, {trim}-{100-trim} percentiles on each axis"))
         write(dst/"candidates.json",rows)
-        evaluate(dst,folder if name=="A1" else None)
+        evaluate(dst,None if name=="A0" else folder)

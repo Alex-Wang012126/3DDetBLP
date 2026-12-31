@@ -13,7 +13,7 @@ def compare(out):
     preds={"A0":{},"A1":{}}
     for frame in cfg["frames"]:
         uid=frame["id"]
-        d=decode(cv2.imread(str(DATA/'dev100'/uid/'depth.png'),-1))
+        d=decode(cv2.imread(str(DATA/cfg.get('dataset','dev100')/uid/'depth.png'),-1))
         with np.load(out/'masks'/(uid+'.npz')) as archive:
             assert archive["ids"].tolist()==[r["id"] for r in rows[uid]]
             masks=np.unpackbits(archive["bits"],axis=-1,count=d.shape[1])

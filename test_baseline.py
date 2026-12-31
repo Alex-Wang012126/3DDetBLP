@@ -1,6 +1,7 @@
 import unittest
 import numpy as np
 from evaluate import score
+from prompts import frame_prompts,DEFAULT_PROMPT_MODE
 from geometry import decode, backproject, project, fit, iou
 
 
@@ -11,6 +12,31 @@ def cuboid(x=0., angle=0.):
 
 
 class Tests(unittest.TestCase):
+    def test_prompts(self):
+        frames=[dict(id="000001",sequence="a"),dict(id="000002",sequence="b")]
+        names=["chair","bed","night_stand"]
+        def meta():
+            return [(1,dict(sequenceName="a",groundtruth3DBB=[
+                       dict(classname=x) for x in ("night_stand","lamp","chair","chair")])),
+                    (2,dict(sequenceName="b",groundtruth3DBB=dict(classname="lamp")))]
+        def forbidden():
+            self.fail("A must not read GT")
+        a=frame_prompts(frames,names,DEFAULT_PROMPT_MODE,forbidden)
+        self.assertEqual(a["000001"]["text"],"chair. bed. night stand.")
+        self.assertEqual(a["000001"],a["000002"])
+        b=frame_prompts(frames,names,"B",meta)
+        self.assertEqual(b["000001"],dict(labels=["chair","night_stand"],text="chair. night stand."))
+        self.assertEqual(b["000002"],dict(labels=[],text=""))
+        full=frame_prompts(frames,None,"B",meta)
+        self.assertEqual(full["000001"]["text"],"chair. lamp. night stand.")
+        self.assertEqual(full["000002"]["labels"],["lamp"])
+        empty=frame_prompts(frames[:1],None,"B",lambda:[(1,dict(sequenceName="a",groundtruth3DBB=[]))])
+        self.assertEqual(empty["000001"],dict(labels=[],text=""))
+        with self.assertRaises(ValueError):
+            frame_prompts(frames,None,"A",forbidden)
+        with self.assertRaises(ValueError):
+            frame_prompts([dict(id="000001",sequence="b")],names,"B",meta)
+
     def test_depth(self):
         raw = np.array([[0, 8000, 1, 65535]], dtype=np.uint16)
         np.testing.assert_allclose(decode(raw), [[0, 1, 8, 8]])
@@ -43,6 +69,18 @@ class Tests(unittest.TestCase):
         self.assertIsNone(fit([0,0,40,40],d*(x+y<5),camera,np.eye(3)))
         wide=fit([0,0,40,40],d*mask,camera,np.eye(3),trim=1)
         self.assertTrue(np.all(np.array(wide["size"])>=box["size"]))
+
+    def test_small_box_overlap(self):
+        # Frame 007890:8. The old float32 clipping gave a physically impossible IoU of 1.
+        a=dict(center=[-.00216615577,1.11085284,-.261352035],size=[.0553724,.01344604,.06073188],
+               basis=[[-.9858047893,-.1678955549,0],[.1678955549,-.9858047893,0],[0,0,1]])
+        b=dict(center=[-.01818181818,1.08181818,-.268181818],size=[.09136251,.06428243,.10909091],
+               basis=[[.99503719,.09950372,0],[-.14142136,.98994949,0],[0,0,1]])
+        self.assertAlmostEqual(iou(a,b),.05805,places=5)
+        self.assertAlmostEqual(iou(a,b),iou(b,a),places=10)
+        reversed_basis=[[-v for v in b["basis"][0]],*b["basis"][1:]]
+        self.assertAlmostEqual(iou(a,dict(b,basis=reversed_basis)),iou(a,b))
+        self.assertEqual(iou(a,dict(b,size=[.1,.2,0])),0.)
 
     def test_mask_roundtrip(self):
         mask=np.random.default_rng(0).random((3,20,35))>.5

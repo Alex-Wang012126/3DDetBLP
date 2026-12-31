@@ -63,7 +63,7 @@ def attach_gt(frame, gt, labels, meta):
             [*pts.min(axis=0), *pts.max(axis=0)], t["xyxy"])
 
 
-def pair_by_position(rows, gt):
+def pair_by_position(rows, gt, overlap=iou):
     """Class-blind diagnostic only. Prefer more valid pairs, then greater total overlap."""
     if not rows or not gt:
         return
@@ -73,7 +73,7 @@ def pair_by_position(rows, gt):
     pairs = {i: j for i, j in zip(ii, jj) if weights[i, j]}
     for i, r in enumerate(rows):
         r["comparisons"] = [
-            dict(iou2d=float(overlaps[i, k]), iou3d=iou(r["box"], t) if r["box"] else None)
+            dict(iou2d=float(overlaps[i, k]), iou3d=overlap(r["box"], t) if r["box"] else None)
             for k, t in enumerate(gt)
         ]
         j = int(pairs.get(i, overlaps[i].argmax()))
@@ -88,23 +88,23 @@ def encode(data):
     return b64encode(data).decode("ascii")
 
 
-def inspect_frame(frame, proposals, rows, gt, thresholds, masks=None):
+def inspect_frame(frame, proposals, rows, gt, thresholds, masks=None, dataset="dev100", trim=5, monocular=None):
     uid = frame["id"]
-    folder = DATA / "dev100" / uid
+    folder = DATA / dataset / uid
     for name, digest in frame["sha256"].items():
         if hashlib.sha256((folder / name).read_bytes()).hexdigest() != digest:
             raise ValueError(f"Input changed: {uid}/{name}")
     d = decode(cv2.imread(str(folder / "depth.png"), cv2.IMREAD_UNCHANGED))
     K, tilt = np.array(frame["K"]), np.array(frame["Rtilt"])
     used = [set() for _ in thresholds]
-    if [{k: v for k, v in r.items() if k != "box"} for r in rows] != proposals:
+    if [{k:r[k] for k in ("id","xyxy","score","label")} for r in rows] != proposals:
         raise ValueError(f"Candidates out of sync: {uid}")
     for r in sorted(rows, key=lambda x: -x["score"]):
         a, b = np.floor(r["xyxy"][:2]).astype(int)
         c, e = np.ceil(r["xyxy"][2:]).astype(int)
         selected = d if masks is None else d*masks[r["id"]]
         r["points"] = int(np.count_nonzero(selected[b:e, a:c]))
-        fitted = fit(r["xyxy"], selected, K, tilt)
+        fitted = r["box"] if monocular else fit(r["xyxy"], selected, K, tilt, trim=trim)
         if (fitted is None) != (r["box"] is None) or (fitted and
                 not all(np.allclose(fitted[k], r["box"][k]) for k in fitted)):
             raise ValueError(f"Fit does not reproduce: {r['id']}")
@@ -113,7 +113,7 @@ def inspect_frame(frame, proposals, rows, gt, thresholds, masks=None):
             continue
         # Tie breaking and per-class index follow evaluate.score. Distinct frames
         # never compete for the same annotation, so matching can run per frame.
-        ov, idx = max(((iou(fitted, t), j) for j, t in enumerate(gt)
+        ov, idx = max((((monocular or iou)(fitted, t), j) for j, t in enumerate(gt)
                        if t["label"] == r["label"]), default=(0., -1))
         r.update(overlap=ov, target=idx)
         for j, cutoff in enumerate(thresholds):
@@ -127,10 +127,34 @@ def inspect_frame(frame, proposals, rows, gt, thresholds, masks=None):
                 depth=encode(zlib.compress(mm.tobytes())))
 
 
+def export_masks(out, uid, rows, masks, quality):
+    folder=out/"masks_png"/uid
+    folder.mkdir(exist_ok=True,parents=True)
+    info=[]
+    if list(masks)!=[r["id"] for r in rows]:
+        raise ValueError("Candidate order mismatch: "+uid)
+    for r,m,q in zip(rows,masks.values(),quality,strict=True):
+        name=folder/(r["id"].replace(":","_")+".png")
+        if not cv2.imwrite(str(name),m*255,[cv2.IMWRITE_PNG_COMPRESSION,4]):
+            raise IOError(name)
+        if not np.array_equal(cv2.imread(str(name),0),m*255):
+            raise ValueError("Mask roundtrip: "+str(name))
+        l,t=np.floor(r["xyxy"][:2]).astype(int)
+        x,y=np.ceil(r["xyxy"][2:]).astype(int)
+        info.append(dict(path=name.relative_to(out).as_posix(),quality=float(q),
+                         pixels=int(m.sum()),inside=int(m[t:y,l:x].sum())))
+    return info
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run",type=Path)
     out = parser.parse_args().run
+    if json.loads((out/"config.json").read_bytes()).get("dataset")=="dev1000":
+        from inspect_lazy import build
+        det=ROOT/"outputs/DetAny3D"/out.name/out.name.split("_")[0]
+        build(out,det if (det/"summary.csv").exists() else None)
+        return
     cfg, proposals, gt = [json.loads((out/"A1"/(f+".json")).read_bytes()) for f in
                           ("config","candidates","targets")]
     meta = annotations_2d()
@@ -151,6 +175,7 @@ def main():
                 with np.load(out/"masks"/(uid+".npz")) as record:
                     binary=np.unpackbits(record["bits"],axis=-1,count=frames[i]["w"])
                     masks=dict(zip(record["ids"].tolist(),binary,strict=True))
+                    frames[i]["sam"]=export_masks(out,uid,proposals[uid],masks,record["quality"])
                 frames[i]["runs"]=[encode(np.flatnonzero(np.diff(
                     m.ravel(),prepend=0,append=0)).astype("<u4").tobytes()) for m in masks.values()]
             view=inspect_frame(frame,proposals[uid],pred[uid],gt[uid],cutoffs,masks)
@@ -165,6 +190,8 @@ def main():
                 raise ValueError("Mismatch with summary.csv")
     pairs=[]
     for frame, view in zip(cfg["frames"],frames,strict=True):
+        uid=frame["id"]
+        view["prompt"]=cfg["frame_prompts"][uid]["text"] if "frame_prompts" in cfg else cfg["prompt"]
         attach_gt(frame,view["gt"],cfg["labels"],meta)
         for key in ("rows","plain"):
             pair_by_position(view[key],view["gt"])
@@ -177,11 +204,17 @@ def main():
                 iou0=(a["spatial"]["iou3d"] or 0) if g else "",
                 iou1=(sp["iou3d"] or 0) if g else "",
                 tp0=int(a["match"][0]),tp1=int(b["match"][0])))
+    with (out/"masks_png"/"index.csv").open("w",newline="",encoding="utf-8-sig") as fp:
+        writer=csv.DictWriter(fp,fieldnames=["id","label","path","quality","pixels","inside","valid"])
+        writer.writeheader()
+        for view in frames:
+            for r,m in zip(view["rows"],view["sam"],strict=True):
+                writer.writerow(dict(id=r["id"],label=r["label"],valid=r["points"],**m))
     with (out/"paired.csv").open("w",newline="",encoding="utf-8-sig") as fp:
         writer=csv.DictWriter(fp,fieldnames=pairs[0])
         writer.writeheader()
         writer.writerows(pairs)
-    data=dict(frames=frames,summary=stats[1],stats=stats,threshold=cfg["threshold"],model=cfg["model"],labels=cfg["labels"])
+    data=dict(frames=frames,prompt_mode=cfg.get("prompt_mode","A"),summary=stats[1],stats=stats,threshold=cfg["threshold"],model=cfg["model"],labels=cfg["labels"])
     template = Path(__file__).with_name("viewer.html").read_text(encoding="utf8")
     page = template.replace("/*RUN_DATA*/null", json.dumps(data, allow_nan=False).replace("</", "<\\/"))
     (out/"inspect.html").write_text(page, encoding="utf8")

@@ -29,15 +29,20 @@ hr{border:0;border-top:1px solid #e6ebef;margin:15px 0}details{margin:14px 0}sum
 @media(max-width:900px){.grid{grid-template-columns:1fr}main{padding:12px}nav button{flex:1 1 40%}article{padding:10px}}
 </style>
 <main>
-<header><div><small>SUN RGB-D　/　100 帧开发样本</small><h1>SAM 分割与三维框对照</h1></div><span id="meta"></span></header>
+<header><div><small id="dataset">SUN RGB-D　/　训练集开发样本</small><h1>单帧三维检测对照</h1></div><span id="meta"></span></header>
 <div class="row" id="controls">
-<label>方法 <select id="branch"><option value="1">A1 · 使用 SAM</option><option value="0">A0 · 仅矩形</option></select></label>
+<label>方法 <select id="branch"><option value="1">A1 · SAM 5%–95%</option><option value="0">A0 · 矩形 5%–95%</option></select></label>
+<button id="backFrame">上一帧</button>
 <label>帧 <select id="frame"></select></label>
+<button id="nextFrame">下一帧</button>
+<label>定位 <input id="find" type="search" placeholder="帧号或候选 ID" style="width:130px;padding:8px;border:1px solid #bccbd7;border-radius:6px"></label>
+<button id="go">跳转</button><span id="progress" role="status"></span>
 <label>候选 <select id="candidate"></select></label>
 <button id="prev" aria-label="上一个候选">←</button><button id="next" aria-label="下一个候选">→</button>
 <select id="jump" aria-label="示例"><option value="">跳到示例…</option></select>
 <select id="errors" aria-label="查看类别不一致的候选"></select>
 </div>
+<div class="pairbar"><b id="protocol"></b>　<code id="caption"></code></div>
 <div class="grid">
 <article>
 <div class="row pairbar">
@@ -45,7 +50,10 @@ hr{border:0;border-top:1px solid #e6ebef;margin:15px 0}details{margin:14px 0}sum
 <select id="instance" aria-label="手动查看本帧任一 GT"></select>
 </div>
 <p id="pairHelp"></p>
-<nav id="tabs"><button>1　选点区域</button><button>2　深度图</button><button>3　三维点云</button><button>4　投影对照</button></nav>
+<nav id="tabs"><button>1　选点区域</button><button>2　深度图</button><button>3　三维点云</button><button>4　投影对照</button><button>5　SAM 原始掩码</button></nav>
+<div id="maskTools" class="row" style="display:none;margin-bottom:12px">
+<select id="showMask" aria-label="掩码显示方式"><option value="overlay">原始掩码叠加</option><option value="binary">黑白掩码</option><option value="compare">从掩码到拟合</option></select>
+<a id="saveMask" download>保存原始 PNG</a><small id="nMask"></small></div>
 <canvas id="scene" width="1000" height="660"></canvas>
 <div id="legend" class="row"></div>
 <div id="readout"></div>
@@ -68,7 +76,7 @@ hr{border:0;border-top:1px solid #e6ebef;margin:15px 0}details{margin:14px 0}sum
 <p>按位置查看时，先不看类别，只保留二维 IoU ≥ 0.50 的候选关系。每帧优先让尽量多的物体一对一配对，再最大化总二维 IoU。重复候选可参考其最接近的标注，但不重复计入一对一统计。遮挡、标注误差和相邻目标可能造成歧义。可手动切换 GT 检查。</p>
 <p>正式评测只看同类三维框。每个候选按置信度从高到低处理，在当前帧找同类中 3D IoU 最大的 GT。达标且未被占用才计入命中。若已被占用，不再改配第二名。阈值只影响正式判定，不改变图中的辅助配对。</p>
 </details>
-<small>数据来自本次实验记录、dev100 原始图像和 SUNRGBDMeta2DBB_v2.mat。可用桌面版 Edge 或 Chrome 离线打开。</small>
+<small>可用桌面版 Edge 或 Chrome 离线打开。按需加载版请保留与 inspect.html 同级的 viewer_frames 文件夹。</small>
 </main>
 <script>
 const data=/*RUN_DATA*/null;
@@ -95,13 +103,36 @@ $('meta').textContent=data.model+'　·　'+data.labels.length+' 类　·　二�
 function totals(){ $('overall').innerHTML='<table><tr><th>IoU</th><th>命中 / 标注</th><th>mAP</th></tr>'+data.summary.map(q=>'<tr><td>'+f2(+q.iou)+'</td><td>'+q.tp+' / '+q.gt+'</td><td>'+(100*q.mAP).toFixed(+q.mAP<.001?5:2)+'%</td></tr>').join('')+'</table>';
 }
 totals();
-const enabled=()=>$('branch').value==='1';
+const keys=data.branches||['plain','rows'], branch=()=>keys[+$('branch').value];
+if(keys.includes('wide'))opt('branch',keys.indexOf('wide'),'A1 · SAM 1%–99%');
+if(keys.includes('det'))opt('branch',keys.indexOf('det'),'DetAny3D · 单目');
+const enabled=()=>['rows','wide'].includes(branch());
+const mono=()=>branch()==='det';
+if(data.lazy)$('dataset').textContent='SUN RGB-D　/　训练集开发样本　/　按帧加载';
 $('branch').onchange=()=>{
  data.summary=data.stats[+$('branch').value];totals();
  if(depth)choose(true)
 };
+$('protocol').textContent=data.prompt_mode==='B'?'B · 本帧 GT 类别联合提示':'A · 固定词表';
+if(data.all_gt)$('protocol').textContent='B · 本帧全部三维 GT 类名';
+function readFrame(q){
+ if(!data.lazy)return Promise.resolve(q);
+ return new Promise((resolve,reject)=>{
+  const tag=document.createElement('script');tag.src='viewer_frames/'+q.id+'.js';
+  tag.onload=()=>{tag.remove();if(tag.frame?.id===q.id)resolve(tag.frame);else reject(Error(q.id))};
+  tag.onerror=()=>{tag.remove();reject(Error(q.id))};
+  document.head.appendChild(tag)
+ })
+}
 async function load(key){
- const num=++serial; depth=null; f=frames[+$('frame').value]; $('candidate').length=0;
+ const num=++serial; depth=null; $('candidate').length=0;
+ const n=+$('frame').value,q=frames[n];
+ $('progress').textContent='读取 '+q.id+'…';
+ $('backFrame').disabled=n===0;$('nextFrame').disabled=n===frames.length-1;
+ document.querySelector('.grid').style.visibility='hidden';$('raw').textContent='';
+ try{
+ const frame=await readFrame(q);if(num!==serial)return; f=frame;
+ $('caption').textContent=f.prompt||'本帧无词表内标注，未调用检测器';
  f.rows.forEach((a,i)=>opt('candidate',i,a.id+' · '+a.label+' · '+f3(a.score)+(mismatch(f,a)?' *':'')));
  $('candidate').selectedIndex=Math.max(0,f.rows.findIndex(a=>a.id===key));
  const photo=new Image(); photo.src='data:image/jpeg;base64,'+f.rgb;
@@ -116,7 +147,20 @@ async function load(key){
   pixels.data.set(depth[i]?[250-221*t,204-137*t,74+116*t,255]:[8,18,25,255],4*i)
  }
  h.putImageData(pixels,0,0);choose();
+ document.querySelector('.grid').style.visibility='visible';
+ $('progress').textContent=(n+1)+' / '+frames.length;
+ }catch(err){if(num===serial)$('progress').textContent='读取失败 '+q.id+'，请检查 viewer_frames 文件夹。';console.error(err)}
 }
+function shift(d){$('frame').selectedIndex+=d;load()}
+$('backFrame').onclick=()=>shift(-1);$('nextFrame').onclick=()=>shift(1);
+$('go').onclick=()=>{
+ const [id,idx]=$('find').value.trim().split(':'),n=frames.findIndex(v=>v.id===id.padStart(6,'0'));
+ if(n<0||idx!==undefined&&!frames[n].rows.some(a=>a.id===frames[n].id+':'+idx)){
+   $('progress').textContent='未找到该帧或候选';return
+ }
+ $('frame').value=n;load(frames[n].id+':'+idx)
+};
+$('find').onkeydown=e=>{if(e.key==='Enter')$('go').click()};
 function jump(key){$('frame').value=frames.findIndex(q=>q.rows.some(a=>a.id===key));load(key)}
 $('frame').onchange=()=>load();$('candidate').onchange=()=>choose();
 $('jump').onchange=e=>{if(e.target.value){$('mode').value='position';jump(e.target.value)}e.target.value=''};
@@ -172,7 +216,7 @@ function tags(pred,truth,w,h){
 function choose(retain=false){
  if(!depth)return;
  const idx=+$('candidate').value;
- r=(enabled()?f.rows:f.plain)[idx];cloud=[];
+ r=f[branch()][idx];cloud=[];
  if(!retain){zoom=1;angle=0;pitch=.88}
  mask=null;shade=null;
  if(r && enabled()){
@@ -180,7 +224,7 @@ function choose(retain=false){
    const runs=new Uint32Array(Uint8Array.from(atob(f.runs[idx]),c=>c.charCodeAt(0)).buffer);
    for(let i=0;i<runs.length;i+=2)mask.fill(1,runs[i],runs[i+1])
  }
- if(r){
+ if(r&&!mono()){
    shade=document.createElement('canvas');shade.width=f.w;shade.height=f.h;
    const paint=shade.getContext('2d'),pixels=paint.createImageData(f.w,f.h);
    const [l,t,x,y]=r.xyxy;
@@ -218,12 +262,18 @@ function info(){
    (manual?'已隐藏对照框':byPos?(f.gt.length?'无达标二维配对，可手动检查 GT。':'本帧没有评测范围内的 GT。'):'没有重叠的同类三维框。');
  $('title').textContent=r?r.label+'　·　'+r.id:'本帧没有候选';
  $('values').innerHTML=r?'<table><tr><th>二维置信度</th><td>'+f3(r.score)+'</td></tr><tr><th>拟合有效点</th><td>'+r.points.toLocaleString()+'</td></tr><tr><th>二维框 / px</th><td>'+r.xyxy.map(Math.round).join(', ')+'</td></tr></table>':'';
+ if(mono()&&r)$('values').querySelector('tr:nth-child(2)').innerHTML='<th>输入</th><td>RGB、二维框、内参</td>';
  $('score').textContent=pair&&b?f3(pair.iou3d):'—';
  $('hit').innerHTML='<mark>'+(!b?'未生成三维框':!same?'无同类标注':r.match[j]?'命中':r.overlap<t?'重叠不足':'重复检测')+'</mark>';
  $('official').textContent=(!b?'无三维预测，不参与排序。':!same?'本帧无 '+r.label+' 标注。':r.overlap===0?'同类最佳 3D IoU 为 0。':'同类最佳 GT #'+same.objid+' · '+same.label+' · 3D IoU '+f3(r.overlap))+
    (pair&&gt.label!==r.label?' 当前对照的类别不同，不计为该 GT 的命中。':'');
  const fmt=(a,i)=>a?(i===0?a.size.slice(0,2).sort((u,v)=>v-u).concat(a.size[2]):a.center).map(f2).join(' / '):'—';
- $('compare').innerHTML='<table><tr><th>米</th><th>水平长边 / 短边 / 高</th></tr><tr><td>预测</td><td>'+fmt(b,0)+'</td></tr><tr><td>标注</td><td>'+fmt(gt,0)+'</td></tr></table>';
+ $('compare').innerHTML='<table><tr><th>米</th><th>局部前两轴（长 / 短）及第三轴</th></tr><tr><td>预测</td><td>'+fmt(b,0)+'</td></tr><tr><td>标注</td><td>'+fmt(gt,0)+'</td></tr></table>';
+ if(pair&&keys.length>2){
+   const rows=keys.map(k=>{const a=f[k][+$('candidate').value],v=a.comparisons[f.gt.indexOf(gt)].iou3d;
+     return '<tr><th>'+({plain:'A0',rows:'A1 默认',wide:'A1 宽边界',det:'DetAny3D'})[k]+'</th><td>'+(v==null?'—':f3(v))+'</td></tr>'});
+   $('compare').innerHTML+='<table><tr><th>同一对照目标</th><th>3D IoU</th></tr>'+rows.join('')+'</table>'
+ }
  $('hint').textContent=!r?'请切换到其他帧。':!b?(r.points<30?'有效深度点少于 30 个，拟合在这里停止。':'拟合尺寸退化。'):!gt?'未选择对照框。':'预测中心与标注中心相距 '+f2(Math.hypot(...b.center.map((x,i)=>x-gt.center[i])))+' 米。';
  $('raw').textContent=JSON.stringify({frame:f.id,K:f.K,Rtilt:f.R,prediction:r,displayed_gt:gt??null,best_same_class:same??null,all_targets:f.gt},null,2)
 }
@@ -240,15 +290,43 @@ function cloudView(){
  tags(corners(r?.box).map(proj),corners(gt).map(proj),W,H);
  ctx.fillStyle='white';ctx.font='18px system-ui';ctx.fillText('1 m',24,H-34);ctx.fillRect(24,H-25,scale,2)
 }
+$('showMask').onchange=()=>{if(depth)draw()};
+function showSAM(){
+ const idx=+$('candidate').value,q=f.sam[idx];
+ $('saveMask').style.display=q?'':'none';
+ $('nMask').textContent=q?'原始 '+q.pixels+' px · 框内 '+q.inside+' px · 有效深度 '+f.rows[idx].points+' 点':'此帧无候选';
+ if(!q)return;
+ const bits=new Uint32Array(Uint8Array.from(atob(f.runs[idx]),c=>c.charCodeAt(0)).buffer);
+ const selected=$('showMask').value,binary=selected==='binary';
+ const canvas=document.createElement('canvas');canvas.width=f.w;canvas.height=f.h;
+ const c=canvas.getContext('2d'),pixels=c.createImageData(f.w,f.h);
+ const a=new Uint32Array(pixels.data.buffer);
+ a.fill(0xff000000);
+ for(let i=0;i<bits.length;i+=2)a.fill(0xffffffff,bits[i],bits[i+1]);
+ c.putImageData(pixels,0,0);
+ $('saveMask').href=canvas.toDataURL('image/png');$('saveMask').download=q.path.split('/').pop();
+ if(!binary){
+   const [x,y,X,Y]=r.xyxy;
+   for(let p=0;p<a.length;p++){
+     if(a[p]===0xff000000){a[p]=0;continue}
+     const inside=p%f.w>=Math.floor(x)&&p%f.w<X&&Math.floor(p/f.w)>=Math.floor(y)&&Math.floor(p/f.w)<Y;
+     a[p]=selected==='overlay'?0x99ffb600:!inside?0xc6ec41dd:depth[p]?0xa486df0c:0xc61093ff
+   }
+   c.putImageData(pixels,0,0)
+ }
+ ctx.drawImage(canvas,0,0);
+ if(!binary)rectangle(r.xyxy,orange,false)
+}
 function draw(){
  [...$('tabs').children].forEach((b,i)=>b.classList.toggle('on',i===tab));
+ $('maskTools').style.display=tab===4?'flex':'none';
  cv.width=1000;cv.height=Math.round(1000*f.h/f.w);cv.style.cursor=tab===2?'grab':'crosshair';
  const k=cv.width/f.w;
  if(tab===2)cloudView();
  else{
   ctx.scale(k,k);ctx.drawImage(tab===1?heat:img,0,0);
   if(shade && tab===0)ctx.drawImage(shade,0,0);
-  if(tab===3){
+  if(tab===4)showSAM();else if(tab===3){
    box(r?.box,orange,project);box(gt,green,project);
    tags(corners(r?.box).map(project),corners(gt).map(project),f.w,f.h)
   }else{
@@ -262,7 +340,13 @@ function draw(){
   (gt?'<b style="color:#047456">■ GT #'+gt.objid+' '+label(gt.label)+'</b>':'')+
   (tab===1?'<span>近 0 m</span><span style="height:10px;width:110px;background:linear-gradient(90deg,#facc4a,#1d43be)"></span>远 8 m　黑色为无效深度':tab===2?'　浅蓝为采样点':'');
  $('readout').textContent=tab===2?'拖动旋转 · 滚轮缩放 · 双击俯视　｜　显示 '+cloud.length+' 个点，拟合使用全部有效点':'移动鼠标查看像素、实测深度与三维坐标';
- $('how').textContent=['蓝色显示用于选点的区域。切换上方方法，比较 A0 矩形和 A1 矩形与 SAM 掩码的交集。无效深度将在拟合前剔除。','显示整幅原始深度，单位为米。切换方法只改变选取的像素。','用内参将像素还原为三维点，再用 Rtilt 校正相机倾斜。水平面主成分给出方向，三个局部轴的 5% 和 95% 分位决定边界。','将三维框的八个角点投回照片。图中比较的是投影，右侧 IoU 使用三维交集与并集的体积计算。'][tab]
+ $('how').textContent=['蓝色显示用于选点的区域。切换上方方法，比较 A0 矩形和 A1 矩形与 SAM 掩码的交集。无效深度将在拟合前剔除。','显示整幅原始深度，单位为米。切换方法只改变选取的像素。','用内参将像素还原为三维点，再用 Rtilt 校正相机倾斜。水平面主成分给出方向，三个局部轴的 5% 和 95% 分位决定边界。','将三维框的八个角点投回照片。图中比较的是投影，右侧 IoU 使用三维交集与并集的体积计算。','显示 A1 的 SAM 原始输出，与上方 A0/A1 切换无关。掩码尚未经过检测框裁剪和深度筛选。'][tab];
+ if(branch()==='wide'&&tab===2)$('how').textContent='使用同一张 SAM 掩码，局部三轴改取 1% 和 99% 分位。';
+ if(mono()){
+  $('how').textContent='DetAny3D 只接收 RGB、二维框和内参。实测深度、框内点云与 A1 的 SAM 掩码仅供对照，未输入该模型。';
+  if(tab===2)$('readout').textContent='拖动旋转 · 滚轮缩放　｜　浅蓝为矩形内实测点，仅供参考'
+ }
+ if(tab===4)$('legend').textContent=({overlay:'蓝色为完整 SAM 输出，橙框为 DINO 提示',binary:'白色为 SAM 前景，黑色为其他区域',compare:'绿色为拟合点，紫色为框外像素，橙色为框内无效深度'})[$('showMask').value]
 }
 cv.onpointerdown=e=>{if(tab===2){drag=[e.clientX,e.clientY];cv.setPointerCapture(e.pointerId)}};
 cv.onpointerup=cv.onpointercancel=()=>drag=null;

@@ -1,5 +1,4 @@
 """SUN RGB-D upright depth coordinates, metres. Box basis vectors are rows."""
-import cv2
 import numpy as np
 
 
@@ -47,12 +46,43 @@ def corners(box):
     return box["center"] + (signs * np.asarray(box["size"])/2) @ np.asarray(box["basis"])
 
 
+def intersection_area(p, q):
+    """Double-precision convex clipping, including nearly parallel edges."""
+    def cross(u,v):
+        return u[0]*v[1]-u[1]*v[0]
+    if (p.max(axis=0)<=q.min(axis=0)).any() or (q.max(axis=0)<=p.min(axis=0)).any():
+        return 0.
+    orientation=cross(q[1]-q[0],q[2]-q[0])
+    if not orientation:
+        return 0.
+    sign=1 if orientation>0 else -1
+    for j,end in enumerate(q):
+        origin=q[j-1]
+        edge=end-origin
+        clipped=[]
+        prev=p[-1]
+        d=sign*cross(edge,prev-origin)
+        for pt in p:
+            e=sign*cross(edge,pt-origin)
+            if (d>=0)!=(e>=0):
+                clipped.append(prev+(pt-prev)*(d/(d-e)))
+            if e>=0:
+                clipped.append(pt)
+            prev,d=pt,e
+        if len(clipped)<3:
+            return 0.
+        p=clipped
+    return abs(sum(cross(p[i-1]-p[0],p[i]-p[0]) for i in range(2,len(p))))*.5
+
+
 def iou(a, b):
+    if min(a["size"])<=0 or min(b["size"])<=0:
+        return 0.
     pa, pb = corners(a), corners(b)
     height = min(pa[:, 2].max(), pb[:, 2].max()) - max(pa[:, 2].min(), pb[:, 2].min())
     if height <= 0:
         return 0.
-    area, _ = cv2.intersectConvexConvex(pa[:4,:2].astype("float32"), pb[:4,:2].astype("float32"))
+    area = intersection_area(pa[:4,:2], pb[:4,:2])
     volume = np.prod(a["size"])+np.prod(b["size"])
     inter = max(0., area)*height
     return float(np.clip(inter/(volume-inter), 0., 1.))

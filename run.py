@@ -9,7 +9,8 @@ import torch
 from PIL import Image
 from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
 
-from prepare import DATA, ROOT
+from prepare import DATA, ROOT, select
+from prompts import DEFAULT_PROMPT_MODE, caption, frame_prompts
 
 MODEL = ROOT / "pretrained_weights/grounding-dino-tiny"
 SHA = "1a2412ef99bd74bcd3c2a246fa1e48581f8889a1300c9051974741314fc042f3"
@@ -55,12 +56,16 @@ def detect(image, model, processor, threshold, frame_id, names, prompt):
 
 
 
-def detect_all(out, extended, threshold):
+def detect_all(out, extended, threshold, mode=DEFAULT_PROMPT_MODE, dataset="dev100", all_gt=False):
     names = LABELS + (EXTRA if extended else [])
-    prompt = ". ".join(x.replace("_"," ") for x in names) + "."
-    frames = json.loads((DATA / "dev100.json").read_bytes())
-    if len(frames)!=100 or len({f["id"] for f in frames})!=100:
-        raise ValueError("Expected 100 distinct frames")
+    prompt = caption(names) if mode == "A" else None
+    frames = json.loads((DATA / (dataset+".json")).read_bytes())
+    selected = select(dataset)
+    if [(f["id"],f["sequence"]) for f in frames] != [(f"{i:06d}",r["sequenceName"]) for i,r in selected]:
+        raise ValueError("Manifest does not match training selection")
+    prompts = frame_prompts(frames, None if all_gt else names, mode, annotations=lambda: selected)
+    if all_gt:
+        names=sorted({label for query in prompts.values() for label in query["labels"]})
     verify(MODEL/"model.safetensors", SHA)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     processor = AutoProcessor.from_pretrained(MODEL, local_files_only=True, use_fast=False)
@@ -69,18 +74,23 @@ def detect_all(out, extended, threshold):
     ).to(device).eval()
     out.mkdir(parents=True)
     print(out, flush=True)
-    write(out/"config.json", dict(labels=names, prompt=prompt, threshold=threshold,
+    write(out/"config.json", dict(dataset=dataset, labels=names, prompt=prompt, prompt_mode=mode, all_gt=all_gt,
+          frame_prompts=prompts, threshold=threshold,
           model=MODEL.name, revision=json.loads((MODEL/"info.json").read_bytes())["sha"],
           weight_sha256=SHA, device=torch.cuda.get_device_name() if device=="cuda" else device,
           torch=torch.__version__, frames=frames, fit="XY PCA, 5-95 percentiles on each axis"))
     candidates = {}
     for i,frame in enumerate(frames,1):
         uid = frame["id"]
-        folder = DATA/"dev100"/uid
+        folder = DATA/dataset/uid
         for name, digest in frame["sha256"].items():
             verify(folder/name, digest)
-        rgb = Image.open(folder/"rgb.jpg").convert("RGB")
-        candidates[uid] = detect(rgb, model, processor, threshold, uid, names, prompt)
+        query = prompts[uid]
+        if query["labels"]:
+            rgb = Image.open(folder/"rgb.jpg").convert("RGB")
+            candidates[uid] = detect(rgb, model, processor, threshold, uid, query["labels"], query["text"])
+        else:
+            candidates[uid] = []  # Keep empty frames in the evaluation.
         if i%10==0:
             print("DINO", i, flush=True)
     write(out/"candidates.json", candidates)
@@ -89,20 +99,38 @@ def detect_all(out, extended, threshold):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--threshold", type=float, default=0.25)
+    parser.add_argument("--prompt-mode", choices=["A","B"], type=str.upper,
+                        help="A: full vocabulary (default), B: joint per-frame GT class list")
     parser.add_argument("--extended",action="store_true")
+    parser.add_argument("--all-gt",action="store_true",help="B only: all distinct per-frame 3D class names, no allowlist")
+    parser.add_argument("--dataset",choices=["dev100","dev1000"],default="dev100")
+    parser.add_argument("--wide",action="store_true",help="Also evaluate SAM with 1-99 percentiles")
+    parser.add_argument("--output-name",help="New directory name under outputs/baseline_SAM")
     parser.add_argument("--detect-only",action="store_true")
     parser.add_argument("--from-detections",type=Path)
     args = parser.parse_args()
     if not 0 < args.threshold < 1:
         parser.error("threshold must be in (0,1)")
     out = args.from_detections
-    if not out:
-        out = ROOT/"outputs/baseline_SAM"/datetime.now().strftime(
-            ("extended16" if args.extended else "core10")+"_dev100_%Y%m%d_%H%M%S")
-        detect_all(out,args.extended,args.threshold)
+    if out:
+        cached = json.loads((out/"config.json").read_bytes()).get("prompt_mode","A")
+        if args.prompt_mode and args.prompt_mode != cached:
+            parser.error("Cannot change prompts for cached detections. Omit --from-detections to rerun DINO.")
+    else:
+        mode = args.prompt_mode or DEFAULT_PROMPT_MODE
+        if args.all_gt and (mode!="B" or args.extended):
+            parser.error("--all-gt needs --prompt-mode B without --extended")
+        prefix = "allGT" if args.all_gt else "extended16" if args.extended else "core10"
+        if mode == "B":
+            prefix += "_B"
+        name=args.output_name or datetime.now().strftime(prefix+"_"+args.dataset+"_%Y%m%d_%H%M%S")
+        if Path(name).name!=name or name in ('.','..'):
+            parser.error("Invalid output directory name")
+        out = ROOT/"outputs/baseline_SAM"/name
+        detect_all(out,args.extended,args.threshold,mode,args.dataset,args.all_gt)
     if not args.detect_only:
         from segment import process
-        process(out)
+        process(out,wide=args.wide)
 
 
 if __name__=="__main__":

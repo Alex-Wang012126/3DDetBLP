@@ -79,7 +79,7 @@ def metadata():
     return loadmat(path, simplify_cells=True)["SUNRGBDMeta"], loadmat(split, simplify_cells=True)
 
 
-def select():
+def select(dataset="dev100"):
     meta, split = metadata()
     train = {"SUNRGBD/" + str(s).split("SUNRGBD/")[-1].rstrip("/") for s in split["alltrain"]}
     pool = [(i, r) for i, r in enumerate(meta, 1) if r["sequenceName"] in train and r["valid"]]
@@ -88,6 +88,19 @@ def select():
     chosen = [pool[int((i+0.5)*len(pool)/100)] for i in range(100)]
     if len({r["sequenceName"] for _, r in chosen}) != 100:
         raise ValueError("Duplicate sequence")
+    if dataset == "dev1000":
+        import random
+        test = {"SUNRGBD/" + str(s).split("SUNRGBD/")[-1].rstrip("/") for s in split["alltest"]}
+        if len(pool) != 5285 or len(test) != 5050 or train & test:
+            raise ValueError("Invalid SUN RGB-D split")
+        old = {i for i, _ in chosen}
+        extra = random.Random(20261228).sample([a for a in pool if a[0] not in old], 900)
+        chosen = sorted(chosen + extra, key=lambda a: a[0])
+        sequences = {r["sequenceName"] for _, r in chosen}
+        if len(sequences) != 1000 or not sequences <= train or sequences & test:
+            raise ValueError("Expected 1000 distinct training sequences")
+    elif dataset != "dev100":
+        raise ValueError(dataset)
     return chosen
 
 
